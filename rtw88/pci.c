@@ -524,10 +524,10 @@ static void rtw_pci_dma_reset(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 	rtwpci->rx_tag = 0;
 }
 
-/* Whether the device has packets of this ring left to send */
-static bool rtw_pci_tx_pending(struct rtw_pci_tx_ring *ring)
+/* How many packets of this ring the device has left to send */
+static u32 rtw_pci_tx_pending(struct rtw_pci_tx_ring *ring)
 {
-	return ring->r.wp != ring->r.rp;
+	return (ring->r.wp + ring->r.len - ring->r.rp) % ring->r.len;
 }
 
 static void rtw_pci_dma_release(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
@@ -1037,6 +1037,7 @@ static void rtw_pci_recovery_reset(struct rtw_pci_recovery *rec)
 
 	rec->step = RTW_PCI_RECOVERY_NONE;
 	rec->reloading = false;
+	rec->failed = false;
 }
 
 static void rtw_pci_recovery_work(struct work_struct *work)
@@ -1045,7 +1046,7 @@ static void rtw_pci_recovery_work(struct work_struct *work)
 						    work.work);
 	enum rtw_pci_recovery_step step;
 	struct pci_dev *pdev;
-	bool bound;
+	bool bound, same;
 	int ret;
 
 	spin_lock_bh(&rec->lock);
@@ -1070,7 +1071,13 @@ static void rtw_pci_recovery_work(struct work_struct *work)
 
 	device_release_driver(&pdev->dev);
 
-	if (step == RTW_PCI_RECOVERY_PCI_RESET) {
+	/* a reset would hit a new device in the same slot */
+	spin_lock_bh(&rec->lock);
+	same = rec->pdev == pdev;
+	spin_unlock_bh(&rec->lock);
+
+	if (step == RTW_PCI_RECOVERY_PCI_RESET && same &&
+	    device_is_registered(&pdev->dev)) {
 		ret = pci_reset_function(pdev);
 		if (ret)
 			pci_err(pdev, "PCI reset failed: %d\n", ret);
@@ -1083,7 +1090,7 @@ static void rtw_pci_recovery_work(struct work_struct *work)
 		/* removed, and there is a new device in its place */
 	} else if (bound) {
 		rec->reloading = false;
-		if (rec->failed)
+		if (rec->failed && rec->rtwdev)
 			rtw_pci_recovery_next(rec);
 	} else if (rec->probed && device_is_registered(&pdev->dev)) {
 		pci_err(pdev, "the driver didn't load, trying again with a PCI reset in %u seconds\n",
@@ -1239,6 +1246,16 @@ static void rtw_pci_tx_isr(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 	else
 		count = ring->r.len - (ring->r.rp - cur_rp);
 
+	/* A device that is gone reads as all ones, and one in trouble may
+	 * report anything. Don't take packets for sent that it can't have sent.
+	 */
+	if (cur_rp >= ring->r.len || count > rtw_pci_tx_pending(ring)) {
+		dev_err_ratelimited(rtwdev->dev,
+				    "TX queue %d: bad index 0x%08x, rp %d wp %d\n",
+				    hw_queue, bd_idx, ring->r.rp, ring->r.wp);
+		return;
+	}
+
 	while (count--) {
 		skb = skb_dequeue(&ring->queue);
 		if (!skb) {
@@ -1302,7 +1319,8 @@ static void rtw_pci_tx_stall_log(struct rtw_dev *rtwdev, u8 queue)
 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
 	struct rtw_pci_tx_ring *ring = &rtwpci->tx_rings[queue];
 	u32 bd_idx = rtw_read32(rtwdev, rtw_pci_tx_queue_idx_addr[queue]);
-	dma_addr_t next = rtw_pci_get_tx_data(skb_peek(&ring->queue))->dma;
+	struct sk_buff *skb = skb_peek(&ring->queue);
+	dma_addr_t next = skb ? rtw_pci_get_tx_data(skb)->dma : 0;
 
 	rtw_err(rtwdev,
 		"TX queue %u stalled: %u waiting, driver rp %u wp %u, device rp %lu wp %lu, stopped %d\n",
@@ -1318,7 +1336,7 @@ static void rtw_pci_tx_stall_count(struct rtw_dev *rtwdev)
 {
 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
 	struct rtw_pci_tx_ring *ring;
-	u32 dev_rp;
+	u32 rp;
 	u8 queue;
 
 	lockdep_assert_held(&rtwpci->irq_lock);
@@ -1329,13 +1347,12 @@ static void rtw_pci_tx_stall_count(struct rtw_dev *rtwdev)
 			continue;
 
 		/* A lost interrupt isn't a stall, so look at what the device
-		 * finished. A device that is gone reads as all ones.
+		 * finished.
 		 */
-		dev_rp = rtw_read32(rtwdev, rtw_pci_tx_queue_idx_addr[queue]);
-		dev_rp = (dev_rp >> 16) & TRX_BD_IDX_MASK;
-		if (dev_rp < ring->r.len && dev_rp != ring->r.rp)
-			rtw_pci_tx_isr(rtwdev, rtwpci, queue);
-		else if (ring->stall_cnt < RTW_PCI_TX_STALL_CHECKS)
+		rp = ring->r.rp;
+		rtw_pci_tx_isr(rtwdev, rtwpci, queue);
+		if (ring->r.rp == rp &&
+		    ring->stall_cnt < RTW_PCI_TX_STALL_CHECKS)
 			ring->stall_cnt++;
 	}
 }
@@ -2220,6 +2237,7 @@ int rtw_pci_probe(struct pci_dev *pdev,
 
 	ret = rtw_pci_request_irq(rtwdev, pdev);
 	if (ret) {
+		disable_work_sync(&rtwdev->fw_recovery_work);
 		ieee80211_unregister_hw(hw);
 		goto err_unbind_recovery;
 	}
