@@ -831,15 +831,23 @@ static int rtw_pci_tx_write_data(struct rtw_dev *rtwdev,
 	u32 psb_len;
 	u8 *pkt_desc;
 	struct rtw_pci_tx_buffer_desc *buf_desc;
+	int ret = 0;
 
 	ring = &rtwpci->tx_rings[queue];
 
 	size = skb->len;
 
-	if (queue == RTW_TX_QUEUE_BCN)
+	/* The write index picks the descriptor, so hold the lock until it has
+	 * moved on. rtw_tx() and the TX work can get here at the same time.
+	 */
+	spin_lock_bh(&rtwpci->irq_lock);
+
+	if (queue == RTW_TX_QUEUE_BCN) {
 		rtw_pci_release_rsvd_page(rtwpci, ring);
-	else if (!avail_desc(ring->r.wp, ring->r.rp, ring->r.len))
-		return -ENOSPC;
+	} else if (!avail_desc(ring->r.wp, ring->r.rp, ring->r.len)) {
+		ret = -ENOSPC;
+		goto out_unlock;
+	}
 
 	pkt_desc = skb_push(skb, chip->tx_pkt_desc_sz);
 	memset(pkt_desc, 0, tx_pkt_desc_sz);
@@ -847,8 +855,10 @@ static int rtw_pci_tx_write_data(struct rtw_dev *rtwdev,
 	rtw_tx_fill_tx_desc(rtwdev, pkt_info, skb);
 	dma = dma_map_single(&rtwpci->pdev->dev, skb->data, skb->len,
 			     DMA_TO_DEVICE);
-	if (dma_mapping_error(&rtwpci->pdev->dev, dma))
-		return -EBUSY;
+	if (dma_mapping_error(&rtwpci->pdev->dev, dma)) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
 
 	/* after this we got dma mapped, there is no way back */
 	buf_desc = get_tx_buffer_desc(ring, tx_buf_desc_sz);
@@ -867,8 +877,6 @@ static int rtw_pci_tx_write_data(struct rtw_dev *rtwdev,
 	tx_data->dma = dma;
 	tx_data->sn = pkt_info->sn;
 
-	spin_lock_bh(&rtwpci->irq_lock);
-
 	skb_queue_tail(&ring->queue, skb);
 
 	if (queue == RTW_TX_QUEUE_BCN)
@@ -882,7 +890,7 @@ static int rtw_pci_tx_write_data(struct rtw_dev *rtwdev,
 out_unlock:
 	spin_unlock_bh(&rtwpci->irq_lock);
 
-	return 0;
+	return ret;
 }
 
 static int rtw_pci_write_data_rsvd_page(struct rtw_dev *rtwdev, u8 *buf,
