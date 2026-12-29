@@ -544,8 +544,12 @@ static void rtw_pci_dma_release(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 	rtw_pci_reset_trx_ring(rtwdev);
 	for (queue = 0; queue < RTK_MAX_TX_QUEUE_NUM; queue++) {
 		tx_ring = &rtwpci->tx_rings[queue];
+		/* While connecting, the device is on for a few seconds at a
+		 * time. Remember across that that nothing was sent.
+		 */
+		if (!skb_queue_empty(&tx_ring->queue))
+			tx_ring->stall_cnt++;
 		rtw_pci_free_tx_ring_skbs(rtwdev, tx_ring);
-		tx_ring->stall_cnt = 0;
 	}
 }
 
@@ -1040,6 +1044,9 @@ static void rtw_pci_tx_isr(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 		ieee80211_tx_status_irqsafe(hw, skb);
 	}
 
+	if (cur_rp != ring->r.rp)
+		ring->stall_cnt = 0;
+
 	/* firmware commands moving says nothing about packets */
 	if (rtwpci->tx_stalled && hw_queue != RTW_TX_QUEUE_H2C &&
 	    cur_rp != ring->r.rp) {
@@ -1067,8 +1074,8 @@ static void rtw_pci_tx_stall_log(struct rtw_dev *rtwdev, u8 queue)
 		queue, &next, &ring->last_done_dma);
 }
 
-/* Called every 2 seconds. Reset the device if packets are waiting and none of
- * them has finished for RTW_PCI_TX_STALL_CHECKS checks in a row.
+/* Called every 2 seconds. Reset the device if a queue had packets waiting for
+ * RTW_PCI_TX_STALL_CHECKS checks since it last finished one.
  */
 static void rtw_pci_tx_stall_check(struct rtw_dev *rtwdev)
 {
@@ -1088,12 +1095,8 @@ static void rtw_pci_tx_stall_check(struct rtw_dev *rtwdev)
 			continue;
 
 		ring = &rtwpci->tx_rings[queue];
-		if (skb_queue_empty(&ring->queue) ||
-		    ring->r.rp != ring->stall_rp) {
-			ring->stall_rp = ring->r.rp;
-			ring->stall_cnt = 0;
+		if (skb_queue_empty(&ring->queue))
 			continue;
-		}
 
 		if (++ring->stall_cnt >= RTW_PCI_TX_STALL_CHECKS) {
 			ring->stall_cnt = 0;

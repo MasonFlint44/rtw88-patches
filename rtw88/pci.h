@@ -191,7 +191,6 @@ struct rtw_pci_tx_ring {
 
 	/* for noticing that the device stopped taking packets */
 	dma_addr_t last_done_dma;
-	u32 stall_rp;
 	u8 stall_cnt;
 };
 
