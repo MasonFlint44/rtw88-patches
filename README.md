@@ -38,8 +38,23 @@ Each is its own commit on top of the unmodified source.
    senders use the same descriptor and leave an old address in the next one.
    That could cause the error above, but nothing shows that it did.
 
-Planned: notice when sending has stalled, log the state of the queue, and
-reset the adapter.
+3. **Reset the device when TX stalls.** A safety net, not a fix. If packets
+   have been waiting for 8 to 10 seconds and none has gone out, it logs the
+   state of the queue and resets the adapter, at most three times in 10
+   minutes. It isn't known yet whether this reset is enough after the error
+   above.
+
+When the third one acts, the kernel log has lines like these, with
+`TX is moving again` once a packet goes out:
+
+    TX queue 1 stalled: 254 waiting, driver rp 17 wp 15, device rp 17 wp 15, stopped 1
+    TX queue 1 next packet at 0x00000000feba6000, last finished at 0x00000000feba4000
+    resetting the device to get TX moving
+
+If one of those addresses is on the same page as the one in the memory error,
+that says which packet the adapter was reading. The driver's
+`firmware crash, start reset and recover` warning comes right after; it is
+part of the same recovery and doesn't mean that the firmware crashed.
 
 ## Source
 
