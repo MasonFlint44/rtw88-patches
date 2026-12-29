@@ -2190,12 +2190,14 @@ void rtw_pci_remove(struct pci_dev *pdev)
 	rtwpci = (struct rtw_pci *)rtwdev->priv;
 
 	rtw_pci_recovery_unbind(rtwpci->recovery);
+	/* it calls ieee80211_restart_hw(), which is too late after this */
+	disable_work_sync(&rtwdev->fw_recovery_work);
 	rtw_unregister_hw(rtwdev, hw);
 	rtw_pci_disable_interrupt(rtwdev, rtwpci);
+	rtw_pci_free_irq(rtwdev, pdev);
 	rtw_pci_napi_deinit(rtwdev);
 	rtw_pci_destroy(rtwdev, pdev);
 	rtw_pci_declaim(rtwdev, pdev);
-	rtw_pci_free_irq(rtwdev, pdev);
 	rtw_core_deinit(rtwdev);
 	ieee80211_free_hw(hw);
 }
