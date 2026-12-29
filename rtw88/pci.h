@@ -207,10 +207,40 @@ struct rtw_pci_rx_ring {
 
 #define RX_TAG_MAX	8192
 
-/* The check runs every 2 seconds, so a packet has waited at least 8 seconds */
+/* The check runs every 2 seconds, so this is about 10 seconds */
 #define RTW_PCI_TX_STALL_CHECKS		5
-#define RTW_PCI_TX_STALL_RESETS		3
-#define RTW_PCI_TX_STALL_INTERVAL	(10 * 60 * HZ)
+/* The stall is over once packets have been going out for this long */
+#define RTW_PCI_RECOVERY_OK_TIME	(10 * HZ)
+/* Time for the first step to bring the device back up */
+#define RTW_PCI_RECOVERY_RESTART_TIME	(30 * HZ)
+/* Wait between attempts after the last step */
+#define RTW_PCI_RECOVERY_RETRY_TIME	(60 * HZ)
+
+/* What to do when TX stalls, from least to most drastic */
+enum rtw_pci_recovery_step {
+	RTW_PCI_RECOVERY_NONE,
+	RTW_PCI_RECOVERY_RESTART,	/* power cycle, as for a firmware crash */
+	RTW_PCI_RECOVERY_RELOAD,	/* unbind the driver and bind it again */
+	RTW_PCI_RECOVERY_PCI_RESET,	/* the same, with a PCI reset between */
+};
+
+/* Reloading the driver frees rtw_dev, so this is kept apart from it, for as
+ * long as the module is loaded.
+ */
+struct rtw_pci_recovery {
+	struct list_head list;
+	struct pci_dev *pdev;
+	int domain;
+	u16 devid;
+	struct delayed_work work;	/* holds a reference to pdev */
+
+	spinlock_t lock;		/* for the fields below */
+	struct rtw_dev *rtwdev;		/* NULL if the driver isn't bound */
+	enum rtw_pci_recovery_step step;
+	bool reloading;
+	bool tx_seen;			/* since the last step */
+	unsigned long tx_since;
+};
 
 struct rtw_pci {
 	struct pci_dev *pdev;
@@ -231,8 +261,7 @@ struct rtw_pci {
 	DECLARE_BITMAP(tx_queued, RTK_MAX_TX_QUEUE_NUM);
 	struct rtw_pci_tx_ring tx_rings[RTK_MAX_TX_QUEUE_NUM];
 	struct rtw_pci_rx_ring rx_rings[RTK_MAX_RX_QUEUE_NUM];
-	struct ratelimit_state tx_stall_rs;
-	bool tx_stalled;
+	struct rtw_pci_recovery *recovery;
 	u16 link_ctrl;
 	atomic_t link_usage;
 	bool rx_no_aspm;
