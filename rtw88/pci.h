@@ -188,6 +188,11 @@ struct rtw_pci_tx_ring {
 	struct rtw_pci_ring r;
 	struct sk_buff_head queue;
 	bool queue_stopped;
+
+	/* for noticing that the device stopped taking packets */
+	dma_addr_t last_done_dma;
+	u32 stall_rp;
+	u8 stall_cnt;
 };
 
 struct rtw_pci_rx_buffer_desc {
@@ -202,6 +207,11 @@ struct rtw_pci_rx_ring {
 };
 
 #define RX_TAG_MAX	8192
+
+/* The check runs every 2 seconds, so a packet has waited at least 8 seconds */
+#define RTW_PCI_TX_STALL_CHECKS		5
+#define RTW_PCI_TX_STALL_RESETS		3
+#define RTW_PCI_TX_STALL_INTERVAL	(10 * 60 * HZ)
 
 struct rtw_pci {
 	struct pci_dev *pdev;
@@ -222,6 +232,8 @@ struct rtw_pci {
 	DECLARE_BITMAP(tx_queued, RTK_MAX_TX_QUEUE_NUM);
 	struct rtw_pci_tx_ring tx_rings[RTK_MAX_TX_QUEUE_NUM];
 	struct rtw_pci_rx_ring rx_rings[RTK_MAX_RX_QUEUE_NUM];
+	struct ratelimit_state tx_stall_rs;
+	bool tx_stalled;
 	u16 link_ctrl;
 	atomic_t link_usage;
 	bool rx_no_aspm;

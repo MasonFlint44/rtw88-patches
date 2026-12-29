@@ -19,6 +19,7 @@ struct rtw_hci_ops {
 	void (*link_ps)(struct rtw_dev *rtwdev, bool enter);
 	void (*interface_cfg)(struct rtw_dev *rtwdev);
 	void (*dynamic_rx_agg)(struct rtw_dev *rtwdev, bool enable);
+	void (*tx_stall_check)(struct rtw_dev *rtwdev);
 	void (*write_firmware_page)(struct rtw_dev *rtwdev, u32 page,
 				    const u8 *data, u32 size);
 
@@ -43,6 +44,12 @@ static inline int rtw_hci_tx_write(struct rtw_dev *rtwdev,
 static inline void rtw_hci_tx_kick_off(struct rtw_dev *rtwdev)
 {
 	return rtwdev->hci.ops->tx_kick_off(rtwdev);
+}
+
+static inline void rtw_hci_tx_stall_check(struct rtw_dev *rtwdev)
+{
+	if (rtwdev->hci.ops->tx_stall_check)
+		rtwdev->hci.ops->tx_stall_check(rtwdev);
 }
 
 static inline int rtw_hci_setup(struct rtw_dev *rtwdev)

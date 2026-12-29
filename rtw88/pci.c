@@ -386,6 +386,8 @@ static int rtw_pci_init(struct rtw_dev *rtwdev)
 	rtwpci->irq_mask[3] = IMR_H2CDOK |
 			      0;
 	spin_lock_init(&rtwpci->irq_lock);
+	ratelimit_state_init(&rtwpci->tx_stall_rs, RTW_PCI_TX_STALL_INTERVAL,
+			     RTW_PCI_TX_STALL_RESETS);
 	spin_lock_init(&rtwpci->hwirq_lock);
 	ret = rtw_pci_init_trx_ring(rtwdev);
 
@@ -543,6 +545,7 @@ static void rtw_pci_dma_release(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 	for (queue = 0; queue < RTK_MAX_TX_QUEUE_NUM; queue++) {
 		tx_ring = &rtwpci->tx_rings[queue];
 		rtw_pci_free_tx_ring_skbs(rtwdev, tx_ring);
+		tx_ring->stall_cnt = 0;
 	}
 }
 
@@ -999,6 +1002,7 @@ static void rtw_pci_tx_isr(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 		tx_data = rtw_pci_get_tx_data(skb);
 		dma_unmap_single(&rtwpci->pdev->dev, tx_data->dma, skb->len,
 				 DMA_TO_DEVICE);
+		ring->last_done_dma = tx_data->dma;
 
 		/* just free command packets from host to card */
 		if (hw_queue == RTW_TX_QUEUE_H2C) {
@@ -1036,7 +1040,76 @@ static void rtw_pci_tx_isr(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 		ieee80211_tx_status_irqsafe(hw, skb);
 	}
 
+	/* firmware commands moving says nothing about packets */
+	if (rtwpci->tx_stalled && hw_queue != RTW_TX_QUEUE_H2C &&
+	    cur_rp != ring->r.rp) {
+		rtwpci->tx_stalled = false;
+		rtw_info(rtwdev, "TX is moving again\n");
+	}
+
 	ring->r.rp = cur_rp;
+}
+
+static void rtw_pci_tx_stall_log(struct rtw_dev *rtwdev, u8 queue)
+{
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+	struct rtw_pci_tx_ring *ring = &rtwpci->tx_rings[queue];
+	u32 bd_idx = rtw_read32(rtwdev, rtw_pci_tx_queue_idx_addr[queue]);
+	dma_addr_t next = rtw_pci_get_tx_data(skb_peek(&ring->queue))->dma;
+
+	rtw_err(rtwdev,
+		"TX queue %u stalled: %u waiting, driver rp %u wp %u, device rp %lu wp %lu, stopped %d\n",
+		queue, skb_queue_len(&ring->queue), ring->r.rp, ring->r.wp,
+		(bd_idx >> 16) & TRX_BD_IDX_MASK, bd_idx & TRX_BD_IDX_MASK,
+		ring->queue_stopped);
+	/* to compare with the address in an IOMMU fault */
+	rtw_err(rtwdev, "TX queue %u next packet at %pad, last finished at %pad\n",
+		queue, &next, &ring->last_done_dma);
+}
+
+/* Called every 2 seconds. Reset the device if packets are waiting and none of
+ * them has finished for RTW_PCI_TX_STALL_CHECKS checks in a row.
+ */
+static void rtw_pci_tx_stall_check(struct rtw_dev *rtwdev)
+{
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+	struct rtw_pci_tx_ring *ring;
+	unsigned long stalled = 0;
+	u8 queue;
+
+	spin_lock_bh(&rtwpci->irq_lock);
+
+	for (queue = 0; queue < RTK_MAX_TX_QUEUE_NUM; queue++) {
+		/* BCN and H2C don't report each packet, and HI0 can hold
+		 * multicast until the next DTIM.
+		 */
+		if (queue == RTW_TX_QUEUE_BCN || queue == RTW_TX_QUEUE_H2C ||
+		    queue == RTW_TX_QUEUE_HI0)
+			continue;
+
+		ring = &rtwpci->tx_rings[queue];
+		if (skb_queue_empty(&ring->queue) ||
+		    ring->r.rp != ring->stall_rp) {
+			ring->stall_rp = ring->r.rp;
+			ring->stall_cnt = 0;
+			continue;
+		}
+
+		if (++ring->stall_cnt >= RTW_PCI_TX_STALL_CHECKS) {
+			ring->stall_cnt = 0;
+			stalled |= BIT(queue);
+		}
+	}
+
+	if (stalled && __ratelimit(&rtwpci->tx_stall_rs)) {
+		for_each_set_bit(queue, &stalled, RTK_MAX_TX_QUEUE_NUM)
+			rtw_pci_tx_stall_log(rtwdev, queue);
+		rtw_err(rtwdev, "resetting the device to get TX moving\n");
+		rtwpci->tx_stalled = true;
+		rtw_fw_recovery(rtwdev);
+	}
+
+	spin_unlock_bh(&rtwpci->irq_lock);
 }
 
 static void rtw_pci_rx_isr(struct rtw_dev *rtwdev)
@@ -1635,6 +1708,7 @@ static const struct rtw_hci_ops rtw_pci_ops = {
 	.link_ps = rtw_pci_link_ps,
 	.interface_cfg = rtw_pci_interface_cfg,
 	.dynamic_rx_agg = NULL,
+	.tx_stall_check = rtw_pci_tx_stall_check,
 	.write_firmware_page = rtw_write_firmware_page,
 
 	.read8 = rtw_pci_read8,
