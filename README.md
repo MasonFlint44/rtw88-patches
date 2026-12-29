@@ -38,23 +38,36 @@ Each is its own commit on top of the unmodified source.
    senders use the same descriptor and leave an old address in the next one.
    That could cause the error above, but nothing shows that it did.
 
-3. **Reset the device when TX stalls.** A safety net, not a fix. If packets
-   have been waiting for 8 to 10 seconds and none has gone out, it logs the
-   state of the queue and resets the adapter, at most three times in 10
-   minutes. It isn't known yet whether this reset is enough after the error
-   above.
+3. **Recover when TX stalls.** A safety net, not a fix. If packets have been
+   waiting for about 10 seconds and none has gone out, it logs the state of the
+   queue and takes the next of these steps:
 
-When the third one acts, the kernel log has lines like these, with
-`TX is moving again` once a packet goes out:
+   1. Restart the adapter, as the driver does after a firmware crash.
+   2. Unload the driver from the adapter and load it again.
+   3. The same, with a PCI reset in between. Repeated every minute if needed.
+
+   Once packets have been going out for 10 seconds with no queue stuck, the
+   stall is over and the next one starts at step 1 again. Intel's `iwlwifi`
+   goes through similar steps. It isn't known yet which step, if any, is
+   enough after the error above.
+
+When the third one acts, the kernel log has lines like these:
 
     TX queue 1 stalled: 254 waiting, driver rp 17 wp 15, device rp 17 wp 15, stopped 1
     TX queue 1 next packet at 0x00000000feba6000, last finished at 0x00000000feba4000
-    resetting the device to get TX moving
+    TX stall, step 1: restarting the device
+    TX is moving again
+    TX stall is over after step 1
 
 If one of those addresses is on the same page as the one in the memory error,
 that says which packet the adapter was reading. The driver's
-`firmware crash, start reset and recover` warning comes right after; it is
+`firmware crash, start reset and recover` warning comes with step 1; it is
 part of the same recovery and doesn't mean that the firmware crashed.
+
+To try a step on an adapter that works, write its number (1, 2 or 3) as root.
+Wi-Fi drops while it runs:
+
+    echo 1 > /sys/module/rtw88_pci/parameters/test_recovery
 
 ## Source
 
