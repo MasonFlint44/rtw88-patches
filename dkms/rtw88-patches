@@ -1,0 +1,57 @@
+#!/bin/sh
+# Shows which rtw88 driver each kernel uses.
+#   rtw88-patches [status]
+#   rtw88-patches update KERNEL-VERSION   install the patched driver for this
+#                 kernel if it is meant for it, and log which driver is used
+name=rtw88-patches
+version=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' /usr/src/$name-*/dkms.conf | tail -1)
+check=/usr/src/$name-$version/dkms/check-kernel
+
+installed() {
+	modinfo -k "$1" -F filename rtw88_core 2>/dev/null | grep -q /updates/dkms/
+}
+
+describe() {
+	if installed "$1"; then
+		echo "kernel $1: patched rtw88 driver"
+	elif why=$("$check" "$1"); then
+		echo "kernel $1: Ubuntu's rtw88 driver, because the patched one isn't built"
+	else
+		echo "kernel $1: Ubuntu's rtw88 driver, because $why"
+	fi
+}
+
+case ${1:-status} in
+status)
+	for dir in /lib/modules/*/; do
+		[ -d "$dir/kernel" ] && describe "$(basename "$dir")"
+	done
+	running=$(cat /sys/module/rtw88_core/srcversion 2>/dev/null)
+	if [ -z "$running" ]; then
+		echo "Now: no rtw88 driver is loaded"
+	elif grep -q " $running\$" "/usr/src/$name-$version/dkms/stock-srcversions"; then
+		echo "Now: Ubuntu's driver is loaded"
+	elif [ "$running" = "$(modinfo -F srcversion rtw88_core)" ] &&
+	     modinfo -F filename rtw88_core | grep -q /updates/dkms/; then
+		echo "Now: the patched driver is loaded"
+	else
+		echo "Now: a driver that isn't installed for this kernel is loaded. Restart to use the installed one."
+	fi ;;
+update)
+	# never fails: a kernel update must go on without the patched driver
+	kernel=$2
+	if ! installed "$kernel" && "$check" "$kernel" > /dev/null; then
+		if [ ! -e "/lib/modules/$kernel/build/Makefile" ]; then
+			echo "$name: no headers for kernel $kernel yet"
+		elif ! dkms install "$name/$version" -k "$kernel" < /dev/null; then
+			echo "$name: couldn't build the driver for kernel $kernel. See /var/lib/dkms/$name/$version/build/make.log"
+		fi
+	fi
+	result=$(describe "$kernel")
+	echo "$name: $result"
+	logger -t $name "$result" || true
+	exit 0 ;;
+*)
+	echo "usage: $name [status]" >&2
+	exit 1 ;;
+esac

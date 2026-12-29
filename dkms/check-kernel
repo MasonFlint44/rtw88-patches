@@ -1,0 +1,24 @@
+#!/bin/sh
+# Whether the rtw88 driver that comes with a kernel is the one that these
+# patches are based on. Prints why not.
+#   check-kernel KERNEL-VERSION
+kernel=$1
+list=$(dirname "$(readlink -f "$0")")/stock-srcversions
+stock=/lib/modules/$kernel/kernel/drivers/net/wireless/realtek/rtw88
+
+# DKMS moves them away when it installs others, so this isn't for a kernel that
+# has the patched driver
+if ! ls "$stock"/rtw88_*.ko* > /dev/null 2>&1; then
+	echo "kernel $kernel has no rtw88 driver of its own to compare with"
+	exit 1
+fi
+
+want=$(grep -v '^#' "$list" | sort)
+have=$(for f in "$stock"/rtw88_*.ko*; do
+	name=${f##*/}
+	echo "${name%%.ko*} $(modinfo -F srcversion "$f" 2>/dev/null)"
+done | sort)
+
+[ "$have" = "$want" ] && exit 0
+echo "the rtw88 driver in kernel $kernel is not the version that the patches are for"
+exit 1

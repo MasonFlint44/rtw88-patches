@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs when a kernel or its headers are installed. Never fails, so that it
+# can't get in the way of a kernel update.
+/usr/local/sbin/rtw88-patches update "$1" || true
+exit 0

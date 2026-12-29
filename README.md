@@ -4,9 +4,9 @@ A few patches for `rtw88`, the Linux driver for Realtek Wi-Fi 5 adapters, on
 top of Ubuntu 26.04's version of it. They are about one failure on PCIe
 adapters such as the RTL8821CE and RTL8822CE.
 
-**Status: experimental. The patched driver builds and passes tests in a
-virtual machine with a simulated adapter, but has not been run on hardware
-yet, and there is no installer.**
+**Status: experimental. Tested in a virtual machine with a simulated adapter,
+and each recovery step was run once on a working RTL8821CE. It hasn't met the
+real failure yet.**
 
 ## The failure
 
@@ -50,8 +50,9 @@ Each is its own commit on top of the unmodified source.
    It also takes the next step if the adapter doesn't power on after one.
    Once packets have been going out for 10 seconds with no queue stuck, the
    stall is over and the next one starts at step 1 again. Intel's `iwlwifi`
-   goes through similar steps. It isn't known yet which step, if any, is
-   enough after the error above.
+   goes through similar steps. On a working RTL8821CE, step 1 took the
+   connection down for 0.4 seconds and steps 2 and 3 for 5 to 6. It isn't
+   known yet which step, if any, is enough after the error above.
 
 4. **Smaller fixes for the restart and reload paths.** Unloading the driver
    during a restart could use freed memory, packets queued while the adapter
@@ -83,6 +84,24 @@ Wi-Fi drops while it runs:
 To see everything that was changed:
 
     git diff $(git log --reverse --format=%h | head -1) -- rtw88
+
+## Installing
+
+For Ubuntu 26.04. Needs `dkms` and the headers of the running kernel:
+
+    sudo apt install dkms
+    sudo ./install.sh
+
+Restart to use it. `rtw88-patches status` shows which driver each kernel uses,
+and `sudo ./install.sh uninstall` goes back to Ubuntu's.
+
+When a new kernel is installed, a hook compares the `srcversion` of its rtw88
+modules with [those that these patches are based on](dkms/stock-srcversions).
+If they are the same, the patched driver is built for that kernel too. If
+Ubuntu changed the driver, or the build fails, that kernel uses Ubuntu's driver
+and the kernel update goes on as usual. Either way it is logged:
+
+    journalctl -t rtw88-patches
 
 ## Building
 
