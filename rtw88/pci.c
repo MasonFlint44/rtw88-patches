@@ -2216,6 +2216,43 @@ void rtw_pci_shutdown(struct pci_dev *pdev)
 }
 EXPORT_SYMBOL(rtw_pci_shutdown);
 
+/* For testing: take this step now, on a device that works */
+static int rtw_pci_recovery_test(const char *val, const struct kernel_param *kp)
+{
+	struct rtw_pci_recovery *rec;
+	int ret;
+	u8 step;
+
+	ret = kstrtou8(val, 0, &step);
+	if (ret)
+		return ret;
+	if (step < RTW_PCI_RECOVERY_RESTART || step > RTW_PCI_RECOVERY_PCI_RESET)
+		return -EINVAL;
+
+	ret = -ENODEV;
+	mutex_lock(&rtw_pci_recovery_mutex);
+	list_for_each_entry(rec, &rtw_pci_recovery_list, list) {
+		spin_lock_bh(&rec->lock);
+		if (rec->rtwdev && !rec->reloading &&
+		    test_bit(RTW_FLAG_RUNNING, rec->rtwdev->flags) &&
+		    !test_bit(RTW_FLAG_RESTARTING, rec->rtwdev->flags)) {
+			rec->step = step - 1;
+			rtw_pci_recovery_next(rec);
+			ret = 0;
+		}
+		spin_unlock_bh(&rec->lock);
+	}
+	mutex_unlock(&rtw_pci_recovery_mutex);
+
+	return ret;
+}
+
+static const struct kernel_param_ops rtw_pci_recovery_test_ops = {
+	.set = rtw_pci_recovery_test,
+};
+module_param_cb(test_recovery, &rtw_pci_recovery_test_ops, NULL, 0200);
+MODULE_PARM_DESC(test_recovery, "Write 1, 2 or 3 to run that TX stall recovery step now");
+
 static void __exit rtw_pci_exit(void)
 {
 	struct rtw_pci_recovery *rec, *tmp;
