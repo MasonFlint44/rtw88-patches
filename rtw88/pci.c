@@ -524,6 +524,12 @@ static void rtw_pci_dma_reset(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 	rtwpci->rx_tag = 0;
 }
 
+/* Whether the device has packets of this ring left to send */
+static bool rtw_pci_tx_pending(struct rtw_pci_tx_ring *ring)
+{
+	return ring->r.wp != ring->r.rp;
+}
+
 static void rtw_pci_dma_release(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 {
 	struct rtw_pci_tx_ring *tx_ring;
@@ -532,12 +538,6 @@ static void rtw_pci_dma_release(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 	rtw_pci_reset_trx_ring(rtwdev);
 	for (queue = 0; queue < RTK_MAX_TX_QUEUE_NUM; queue++) {
 		tx_ring = &rtwpci->tx_rings[queue];
-		/* While connecting, the device is on for a few seconds at a
-		 * time. Remember across that that nothing was sent.
-		 */
-		if (!skb_queue_empty(&tx_ring->queue) &&
-		    tx_ring->stall_cnt < RTW_PCI_TX_STALL_CHECKS)
-			tx_ring->stall_cnt++;
 		rtw_pci_free_tx_ring_skbs(rtwdev, tx_ring);
 	}
 }
@@ -596,11 +596,18 @@ static void rtw_pci_reset_tx_queue_state(struct rtw_dev *rtwdev)
 		ieee80211_wake_queues(rtwdev->hw);
 }
 
+static void rtw_pci_recovery_started(struct rtw_pci_recovery *rec);
+static void rtw_pci_tx_stall_count(struct rtw_dev *rtwdev);
+
 static int rtw_pci_start(struct rtw_dev *rtwdev)
 {
 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
 
 	rtw_pci_napi_start(rtwdev);
+
+	/* what was sent before a restart says nothing about it */
+	if (test_bit(RTW_FLAG_RESTARTING, rtwdev->flags))
+		rtw_pci_recovery_started(rtwpci->recovery);
 
 	spin_lock_bh(&rtwpci->irq_lock);
 	rtw_pci_reset_tx_queue_state(rtwdev);
@@ -618,6 +625,10 @@ static void rtw_pci_stop(struct rtw_dev *rtwdev)
 	struct pci_dev *pdev = rtwpci->pdev;
 
 	spin_lock_bh(&rtwpci->irq_lock);
+	/* While connecting, the device is on for a few seconds at a time.
+	 * Remember across them that nothing was sent.
+	 */
+	rtw_pci_tx_stall_count(rtwdev);
 	rtwpci->running = false;
 	rtw_pci_disable_interrupt(rtwdev, rtwpci);
 	spin_unlock_bh(&rtwpci->irq_lock);
@@ -988,24 +999,6 @@ static bool rtw_pci_tx_can_stall(u8 queue)
 static LIST_HEAD(rtw_pci_recovery_list);
 static DEFINE_MUTEX(rtw_pci_recovery_mutex);
 
-static void rtw_pci_recovery_queue(struct rtw_pci_recovery *rec,
-				   unsigned long delay)
-{
-	pci_dev_get(rec->pdev);
-	/* it was already queued and has a reference */
-	if (mod_delayed_work(system_freezable_wq, &rec->work, delay))
-		pci_dev_put(rec->pdev);
-}
-
-static bool rtw_pci_recovery_cancel(struct rtw_pci_recovery *rec)
-{
-	if (!cancel_delayed_work(&rec->work))
-		return false;
-
-	pci_dev_put(rec->pdev);
-	return true;
-}
-
 /* Take the next step. After the last one, repeat it every minute. */
 static void rtw_pci_recovery_next(struct rtw_pci_recovery *rec)
 {
@@ -1024,7 +1017,8 @@ static void rtw_pci_recovery_next(struct rtw_pci_recovery *rec)
 		pci_err(rec->pdev, "TX stall, step 1: restarting the device\n");
 		rtw_fw_recovery(rec->rtwdev);
 		/* to check that it came back up */
-		rtw_pci_recovery_queue(rec, RTW_PCI_RECOVERY_RESTART_TIME);
+		mod_delayed_work(system_freezable_wq, &rec->work,
+				 RTW_PCI_RECOVERY_RESTART_TIME);
 		return;
 	}
 
@@ -1033,30 +1027,45 @@ static void rtw_pci_recovery_next(struct rtw_pci_recovery *rec)
 		rec->step == RTW_PCI_RECOVERY_PCI_RESET ? " with a PCI reset" : "",
 		jiffies_to_msecs(delay) / 1000);
 	rec->reloading = true;
-	rtw_pci_recovery_queue(rec, delay);
+	mod_delayed_work(system_freezable_wq, &rec->work, delay);
+}
+
+/* Forget about the stall, whatever was planned for it */
+static void rtw_pci_recovery_reset(struct rtw_pci_recovery *rec)
+{
+	lockdep_assert_held(&rec->lock);
+
+	rec->step = RTW_PCI_RECOVERY_NONE;
+	rec->reloading = false;
 }
 
 static void rtw_pci_recovery_work(struct work_struct *work)
 {
 	struct rtw_pci_recovery *rec = container_of(work, struct rtw_pci_recovery,
 						    work.work);
-	struct pci_dev *pdev = rec->pdev;
 	enum rtw_pci_recovery_step step;
+	struct pci_dev *pdev;
 	bool bound;
 	int ret;
 
 	spin_lock_bh(&rec->lock);
+	pdev = pci_dev_get(rec->pdev);
 	if (rec->step == RTW_PCI_RECOVERY_RESTART && rec->rtwdev &&
 	    test_bit(RTW_FLAG_RESTARTING, rec->rtwdev->flags)) {
-		pci_err(pdev, "the device didn't come back up\n");
+		pci_err(pdev, "TX stall, step 2: the device didn't come back up, reloading the driver\n");
 		rec->step = RTW_PCI_RECOVERY_RELOAD;
 		rec->reloading = true;
 	}
+	/* leave it alone if another driver took the device meanwhile */
+	if (!rec->rtwdev && READ_ONCE(pdev->dev.driver))
+		rtw_pci_recovery_reset(rec);
 	step = rec->step;
 	if (!rec->reloading) {
 		spin_unlock_bh(&rec->lock);
 		goto out;
 	}
+	rec->probed = false;
+	rec->failed = false;
 	spin_unlock_bh(&rec->lock);
 
 	device_release_driver(&pdev->dev);
@@ -1070,21 +1079,33 @@ static void rtw_pci_recovery_work(struct work_struct *work)
 	bound = device_attach(&pdev->dev) > 0;
 
 	spin_lock_bh(&rec->lock);
-	if (bound) {
+	if (rec->pdev != pdev) {
+		/* removed, and there is a new device in its place */
+	} else if (bound) {
 		rec->reloading = false;
-	} else if (device_is_registered(&pdev->dev)) {
+		if (rec->failed)
+			rtw_pci_recovery_next(rec);
+	} else if (rec->probed && device_is_registered(&pdev->dev)) {
 		pci_err(pdev, "the driver didn't load, trying again with a PCI reset in %u seconds\n",
 			jiffies_to_msecs(RTW_PCI_RECOVERY_RETRY_TIME) / 1000);
 		rec->step = RTW_PCI_RECOVERY_PCI_RESET;
-		rtw_pci_recovery_queue(rec, RTW_PCI_RECOVERY_RETRY_TIME);
+		mod_delayed_work(system_freezable_wq, &rec->work,
+				 RTW_PCI_RECOVERY_RETRY_TIME);
 	} else {
-		rec->step = RTW_PCI_RECOVERY_NONE;
-		rec->reloading = false;
+		/* the device or the driver's module is gone */
+		rtw_pci_recovery_reset(rec);
 	}
 	spin_unlock_bh(&rec->lock);
 
 out:
 	pci_dev_put(pdev);
+}
+
+static void rtw_pci_recovery_started(struct rtw_pci_recovery *rec)
+{
+	spin_lock_bh(&rec->lock);
+	rec->tx_seen = false;
+	spin_unlock_bh(&rec->lock);
 }
 
 static void rtw_pci_recovery_bind(struct rtw_pci_recovery *rec,
@@ -1093,6 +1114,9 @@ static void rtw_pci_recovery_bind(struct rtw_pci_recovery *rec,
 	spin_lock_bh(&rec->lock);
 	rec->rtwdev = rtwdev;
 	rec->tx_seen = false;
+	/* bound by someone else while a retry was waiting */
+	if (cancel_delayed_work(&rec->work))
+		rec->reloading = false;
 	spin_unlock_bh(&rec->lock);
 }
 
@@ -1103,10 +1127,8 @@ static void rtw_pci_recovery_unbind(struct rtw_pci_recovery *rec)
 	/* If this is our own reload, the work is running and not queued. If
 	 * someone else unbinds the driver, don't bind it again.
 	 */
-	if (rtw_pci_recovery_cancel(rec)) {
-		rec->step = RTW_PCI_RECOVERY_NONE;
-		rec->reloading = false;
-	}
+	if (cancel_delayed_work(&rec->work))
+		rtw_pci_recovery_reset(rec);
 	spin_unlock_bh(&rec->lock);
 }
 
@@ -1114,13 +1136,14 @@ static void rtw_pci_recovery_unbind(struct rtw_pci_recovery *rec)
 static struct rtw_pci_recovery *rtw_pci_recovery_get(struct pci_dev *pdev)
 {
 	struct rtw_pci_recovery *rec;
+	struct pci_dev *old = NULL;
 
 	mutex_lock(&rtw_pci_recovery_mutex);
 
 	list_for_each_entry(rec, &rtw_pci_recovery_list, list)
 		if (rec->domain == pci_domain_nr(pdev->bus) &&
 		    rec->devid == pci_dev_id(pdev))
-			goto out;
+			goto found;
 
 	rec = kzalloc_obj(*rec, GFP_KERNEL);
 	if (!rec)
@@ -1131,12 +1154,19 @@ static struct rtw_pci_recovery *rtw_pci_recovery_get(struct pci_dev *pdev)
 	spin_lock_init(&rec->lock);
 	INIT_DELAYED_WORK(&rec->work, rtw_pci_recovery_work);
 	list_add(&rec->list, &rtw_pci_recovery_list);
-out:
-	if (rec && rec->pdev != pdev) {
-		/* a new device in the same slot */
-		rtw_pci_recovery_unbind(rec);
-		rec->pdev = pdev;
+found:
+	spin_lock_bh(&rec->lock);
+	rec->probed = true;
+	if (rec->pdev != pdev) {
+		/* the first one, or a new device in the same slot */
+		old = rec->pdev;
+		rec->pdev = pci_dev_get(pdev);
+		cancel_delayed_work(&rec->work);
+		rtw_pci_recovery_reset(rec);
 	}
+	spin_unlock_bh(&rec->lock);
+	pci_dev_put(old);
+out:
 	mutex_unlock(&rtw_pci_recovery_mutex);
 
 	return rec;
@@ -1171,16 +1201,15 @@ static void rtw_pci_recovery_tx_done(struct rtw_dev *rtwdev)
 	for (queue = 0; queue < RTK_MAX_TX_QUEUE_NUM; queue++)
 		if (rtw_pci_tx_can_stall(queue) &&
 		    rtwpci->tx_rings[queue].stall_cnt &&
-		    !skb_queue_empty(&rtwpci->tx_rings[queue].queue))
+		    rtw_pci_tx_pending(&rtwpci->tx_rings[queue]))
 			goto out;
 
 	/* a waiting retry isn't needed, but let one that has started finish */
-	if (rec->reloading && !rtw_pci_recovery_cancel(rec))
+	if (rec->reloading && !cancel_delayed_work(&rec->work))
 		goto out;
 
 	pci_info(rec->pdev, "TX stall is over after step %d\n", rec->step);
-	rec->reloading = false;
-	rec->step = RTW_PCI_RECOVERY_NONE;
+	rtw_pci_recovery_reset(rec);
 out:
 	spin_unlock_bh(&rec->lock);
 }
@@ -1285,6 +1314,51 @@ static void rtw_pci_tx_stall_log(struct rtw_dev *rtwdev, u8 queue)
 		queue, &next, &ring->last_done_dma);
 }
 
+static void rtw_pci_tx_stall_count(struct rtw_dev *rtwdev)
+{
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+	struct rtw_pci_tx_ring *ring;
+	u32 dev_rp;
+	u8 queue;
+
+	lockdep_assert_held(&rtwpci->irq_lock);
+
+	for (queue = 0; queue < RTK_MAX_TX_QUEUE_NUM; queue++) {
+		ring = &rtwpci->tx_rings[queue];
+		if (!rtw_pci_tx_can_stall(queue) || !rtw_pci_tx_pending(ring))
+			continue;
+
+		/* A lost interrupt isn't a stall, so look at what the device
+		 * finished. A device that is gone reads as all ones.
+		 */
+		dev_rp = rtw_read32(rtwdev, rtw_pci_tx_queue_idx_addr[queue]);
+		dev_rp = (dev_rp >> 16) & TRX_BD_IDX_MASK;
+		if (dev_rp < ring->r.len && dev_rp != ring->r.rp)
+			rtw_pci_tx_isr(rtwdev, rtwpci, queue);
+		else if (ring->stall_cnt < RTW_PCI_TX_STALL_CHECKS)
+			ring->stall_cnt++;
+	}
+}
+
+/* The device can't be used, and the check above only runs while it is on. So
+ * if this happens during recovery, go on from here.
+ */
+static void rtw_pci_power_on_failed(struct rtw_dev *rtwdev)
+{
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+	struct rtw_pci_recovery *rec = rtwpci->recovery;
+
+	spin_lock_bh(&rec->lock);
+	if (rec->step != RTW_PCI_RECOVERY_NONE && rec->rtwdev) {
+		pci_err(rec->pdev, "the device didn't power on\n");
+		if (rec->reloading)
+			rec->failed = true;
+		else
+			rtw_pci_recovery_next(rec);
+	}
+	spin_unlock_bh(&rec->lock);
+}
+
 /* Called every 2 seconds. Start recovery if a queue had packets waiting for
  * RTW_PCI_TX_STALL_CHECKS checks since it last finished one.
  */
@@ -1301,15 +1375,11 @@ static void rtw_pci_tx_stall_check(struct rtw_dev *rtwdev)
 
 	spin_lock_bh(&rtwpci->irq_lock);
 
+	rtw_pci_tx_stall_count(rtwdev);
 	for (queue = 0; queue < RTK_MAX_TX_QUEUE_NUM; queue++) {
 		ring = &rtwpci->tx_rings[queue];
-		if (!rtw_pci_tx_can_stall(queue) ||
-		    skb_queue_empty(&ring->queue))
-			continue;
-
-		if (ring->stall_cnt < RTW_PCI_TX_STALL_CHECKS)
-			ring->stall_cnt++;
-		if (ring->stall_cnt == RTW_PCI_TX_STALL_CHECKS)
+		if (rtw_pci_tx_can_stall(queue) && rtw_pci_tx_pending(ring) &&
+		    ring->stall_cnt == RTW_PCI_TX_STALL_CHECKS)
 			stalled |= BIT(queue);
 	}
 
@@ -1926,6 +1996,7 @@ static const struct rtw_hci_ops rtw_pci_ops = {
 	.interface_cfg = rtw_pci_interface_cfg,
 	.dynamic_rx_agg = NULL,
 	.tx_stall_check = rtw_pci_tx_stall_check,
+	.power_on_failed = rtw_pci_power_on_failed,
 	.write_firmware_page = rtw_write_firmware_page,
 
 	.read8 = rtw_pci_read8,
@@ -2264,11 +2335,18 @@ MODULE_PARM_DESC(test_recovery, "Write 1, 2 or 3 to run that TX stall recovery s
 static void __exit rtw_pci_exit(void)
 {
 	struct rtw_pci_recovery *rec, *tmp;
+	LIST_HEAD(list);
 
-	list_for_each_entry_safe(rec, tmp, &rtw_pci_recovery_list, list) {
-		if (cancel_delayed_work_sync(&rec->work))
-			pci_dev_put(rec->pdev);
-		list_del(&rec->list);
+	/* The parameter can still be written. Don't hold the mutex while
+	 * waiting for the work, which can take it.
+	 */
+	mutex_lock(&rtw_pci_recovery_mutex);
+	list_splice_init(&rtw_pci_recovery_list, &list);
+	mutex_unlock(&rtw_pci_recovery_mutex);
+
+	list_for_each_entry_safe(rec, tmp, &list, list) {
+		cancel_delayed_work_sync(&rec->work);
+		pci_dev_put(rec->pdev);
 		kfree(rec);
 	}
 }

@@ -20,6 +20,7 @@ struct rtw_hci_ops {
 	void (*interface_cfg)(struct rtw_dev *rtwdev);
 	void (*dynamic_rx_agg)(struct rtw_dev *rtwdev, bool enable);
 	void (*tx_stall_check)(struct rtw_dev *rtwdev);
+	void (*power_on_failed)(struct rtw_dev *rtwdev);
 	void (*write_firmware_page)(struct rtw_dev *rtwdev, u32 page,
 				    const u8 *data, u32 size);
 
@@ -50,6 +51,12 @@ static inline void rtw_hci_tx_stall_check(struct rtw_dev *rtwdev)
 {
 	if (rtwdev->hci.ops->tx_stall_check)
 		rtwdev->hci.ops->tx_stall_check(rtwdev);
+}
+
+static inline void rtw_hci_power_on_failed(struct rtw_dev *rtwdev)
+{
+	if (rtwdev->hci.ops->power_on_failed)
+		rtwdev->hci.ops->power_on_failed(rtwdev);
 }
 
 static inline int rtw_hci_setup(struct rtw_dev *rtwdev)

@@ -1518,8 +1518,10 @@ int rtw_core_start(struct rtw_dev *rtwdev)
 	int ret;
 
 	ret = rtwdev->chip->ops->power_on(rtwdev);
-	if (ret)
+	if (ret) {
+		rtw_hci_power_on_failed(rtwdev);
 		return ret;
+	}
 
 	rtw_sec_enable_sec_engine(rtwdev);
 

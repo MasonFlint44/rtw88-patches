@@ -229,15 +229,17 @@ enum rtw_pci_recovery_step {
  */
 struct rtw_pci_recovery {
 	struct list_head list;
-	struct pci_dev *pdev;
 	int domain;
 	u16 devid;
-	struct delayed_work work;	/* holds a reference to pdev */
+	struct delayed_work work;
 
 	spinlock_t lock;		/* for the fields below */
+	struct pci_dev *pdev;
 	struct rtw_dev *rtwdev;		/* NULL if the driver isn't bound */
 	enum rtw_pci_recovery_step step;
 	bool reloading;
+	bool probed;			/* a driver tried this device */
+	bool failed;			/* didn't power on while reloading */
 	bool tx_seen;			/* since the last step */
 	unsigned long tx_since;
 };
