@@ -4,8 +4,9 @@ A few patches for `rtw88`, the Linux driver for Realtek Wi-Fi 5 adapters, on
 top of Ubuntu 26.04's version of it. They are about one failure on PCIe
 adapters such as the RTL8821CE and RTL8822CE.
 
-**Status: experimental. The patched driver builds, but has not been run on
-hardware yet, and there is no installer.**
+**Status: experimental. The patched driver builds and passes tests in a
+virtual machine with a simulated adapter, but has not been run on hardware
+yet, and there is no installer.**
 
 ## The failure
 
@@ -46,10 +47,15 @@ Each is its own commit on top of the unmodified source.
    2. Unload the driver from the adapter and load it again.
    3. The same, with a PCI reset in between. Repeated every minute if needed.
 
+   It also takes the next step if the adapter doesn't power on after one.
    Once packets have been going out for 10 seconds with no queue stuck, the
    stall is over and the next one starts at step 1 again. Intel's `iwlwifi`
    goes through similar steps. It isn't known yet which step, if any, is
    enough after the error above.
+
+4. **Smaller fixes for the restart and reload paths.** Unloading the driver
+   during a restart could use freed memory, packets queued while the adapter
+   is off could confuse the TX queue, and each restart leaked a little memory.
 
 When the third one acts, the kernel log has lines like these:
 
