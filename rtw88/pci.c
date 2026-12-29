@@ -524,16 +524,6 @@ static void rtw_pci_dma_reset(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 	rtwpci->rx_tag = 0;
 }
 
-static int rtw_pci_setup(struct rtw_dev *rtwdev)
-{
-	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
-
-	rtw_pci_reset_trx_ring(rtwdev);
-	rtw_pci_dma_reset(rtwdev, rtwpci);
-
-	return 0;
-}
-
 static void rtw_pci_dma_release(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 {
 	struct rtw_pci_tx_ring *tx_ring;
@@ -550,6 +540,22 @@ static void rtw_pci_dma_release(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 			tx_ring->stall_cnt++;
 		rtw_pci_free_tx_ring_skbs(rtwdev, tx_ring);
 	}
+}
+
+static int rtw_pci_setup(struct rtw_dev *rtwdev)
+{
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+
+	/* The TX work can queue packets while the device is off. The indexes
+	 * start over here, so drop those packets, or every later one is taken
+	 * for an earlier one when it finishes.
+	 */
+	spin_lock_bh(&rtwpci->irq_lock);
+	rtw_pci_dma_release(rtwdev, rtwpci);
+	spin_unlock_bh(&rtwpci->irq_lock);
+	rtw_pci_dma_reset(rtwdev, rtwpci);
+
+	return 0;
 }
 
 static void rtw_pci_napi_start(struct rtw_dev *rtwdev)
